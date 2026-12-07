@@ -3,6 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { IReduxState } from '../app/types';
 import { APP_WILL_MOUNT, APP_WILL_UNMOUNT } from '../base/app/actionTypes';
+import {
+    CONFERENCE_JOINED,
+    ENDPOINT_MESSAGE_RECEIVED,
+    NON_PARTICIPANT_MESSAGE_RECEIVED
+} from '../base/conference/actionTypes';
+import {
+    PARTICIPANT_JOINED,
+    PARTICIPANT_LEFT,
+    PARTICIPANT_UPDATED
+} from '../base/participants/actionTypes';
 import { IParticipant } from '../base/participants/types';
 import MiddlewareRegistry from '../base/redux/MiddlewareRegistry';
 import StateListenerRegistry from '../base/redux/StateListenerRegistry';
@@ -10,9 +20,12 @@ import { ADD_REACTION_MESSAGE } from '../reactions/actionTypes';
 
 import {
     ADD_MESSAGE,
+    ADD_MESSAGE_REACTION,
     CLEAR_CHAT_STATE,
     CLOSE_CHAT,
     EDIT_MESSAGE,
+    MODERATE_MESSAGE,
+    NOTIFY_PRIVATE_RECIPIENTS_CHANGED,
     OPEN_CHAT,
     RETRACT_MESSAGE,
     SEND_MESSAGE,
@@ -20,16 +33,22 @@ import {
     SEND_MESSAGE_MODERATION,
     SEND_MESSAGE_RETRACTION,
     SEND_REACTION,
-    SET_FOCUSED_TAB
+    SET_FOCUSED_TAB,
+    SET_MESSAGE_MODERATION_SUPPORTED,
+    SET_PRIVATE_MESSAGE_RECIPIENT
 } from './actionTypes';
 import {
+    CHAR_LIMIT,
     ChatTabs,
     INCOMING_MSG_SOUND_ID,
     LOBBY_CHAT_MESSAGE,
+    MESSAGE_TYPE_ERROR,
     MESSAGE_TYPE_LOCAL,
-    MESSAGE_TYPE_REMOTE
+    MESSAGE_TYPE_REMOTE,
+    MESSAGE_TYPE_SYSTEM,
+    MODERATE_CHAT_MESSAGE
 } from './constants';
-import './middleware';
+import { handleLobbyMessageReceived, handleLobbyMessageRetracted } from './middleware';
 import { IMessage } from './types';
 
 interface IStoreProvider {
@@ -428,6 +447,7 @@ function createMessage(overrides: Partial<IMessage> = {}): IMessage {
 
 describe('chat/middleware', () => {
     let notifyChatUpdated: ReturnType<typeof vi.fn>;
+    let notifyReceivedChatMessage: ReturnType<typeof vi.fn>;
     let notifySendingChatMessage: ReturnType<typeof vi.fn>;
 
     beforeEach(() => {
@@ -442,11 +462,12 @@ describe('chat/middleware', () => {
         mocks.isPrivateChatEnabled.mockReturnValue(true);
 
         notifyChatUpdated = vi.fn();
+        notifyReceivedChatMessage = vi.fn();
         notifySendingChatMessage = vi.fn();
         vi.stubGlobal('APP', {
             API: {
                 notifyChatUpdated,
-                notifyReceivedChatMessage: vi.fn(),
+                notifyReceivedChatMessage,
                 notifySendingChatMessage
             }
         });
@@ -471,7 +492,7 @@ describe('chat/middleware', () => {
                 displayName: 'Alice',
                 hasRead: true,
                 isReaction: true,
-                message: 'Ã°Å¸â€˜Â',
+                message: '👍',
                 messageType: MESSAGE_TYPE_REMOTE,
                 type: ADD_MESSAGE
             });
@@ -633,6 +654,202 @@ describe('chat/middleware', () => {
             expect(passedToNext).toContainEqual({ type: OPEN_CHAT });
             expect(mocks.resetUnreadPollsCount).toHaveBeenCalledTimes(1);
             expect(notifyChatUpdated).toHaveBeenCalledWith(1, true);
+        });
+    });
+
+    describe('ENDPOINT_MESSAGE_RECEIVED & NON_PARTICIPANT_MESSAGE_RECEIVED', () => {
+        it('moderates message on MODERATE_CHAT_MESSAGE only from moderator and truncates reason to CHAR_LIMIT', () => {
+            const remoteMod = { id: 'mod-1', name: 'Mod', role: 'moderator' } as IParticipant;
+            const remoteUser = { id: 'user-1', name: 'User', role: 'participant' } as IParticipant;
+            const { passedToNext, store } = createTestStore({
+                'features/base/participants': {
+                    local: { id: 'local-1', local: true },
+                    remote: new Map([
+                        [ 'mod-1', remoteMod ],
+                        [ 'user-1', remoteUser ]
+                    ])
+                } as unknown as IReduxState['features/base/participants']
+            });
+
+            store.dispatch({
+                data: { messageId: 'msg-1', reason: 'ignored', type: MODERATE_CHAT_MESSAGE },
+                participant: { isModerator: () => false },
+                type: ENDPOINT_MESSAGE_RECEIVED
+            });
+            expect(passedToNext.filter(a => a.type === MODERATE_MESSAGE)).toHaveLength(0);
+
+            const longReason = 'x'.repeat(CHAR_LIMIT + 50);
+
+            store.dispatch({
+                data: { messageId: 'msg-1', reason: longReason, type: MODERATE_CHAT_MESSAGE },
+                participant: { isModerator: () => true },
+                type: ENDPOINT_MESSAGE_RECEIVED
+            });
+
+            expect(passedToNext).toContainEqual({
+                messageId: 'msg-1',
+                reason: 'x'.repeat(CHAR_LIMIT),
+                type: MODERATE_MESSAGE
+            });
+        });
+
+        it('deduplicates and caps endpoint reactions at 3 while ignoring disabled reactions', () => {
+            const remoteUser = { id: 'user-1', name: 'Alice', role: 'participant' } as IParticipant;
+            const endpointSender = {
+                getId: () => 'user-1',
+                isModerator: () => false
+            };
+
+            const disabledStore = createTestStore({
+                'features/base/config': {
+                    disableReactions: true
+                } as unknown as IReduxState['features/base/config']
+            });
+
+            disabledStore.store.dispatch({
+                data: { name: 'endpoint_reaction', reactions: [ 'joy' ], timestamp: 123 },
+                participant: endpointSender,
+                type: ENDPOINT_MESSAGE_RECEIVED
+            });
+            expect(mocks.pushReactions).not.toHaveBeenCalled();
+
+            const { passedToNext, store } = createTestStore({
+                'features/base/participants': {
+                    local: { id: 'local-1', local: true },
+                    remote: new Map([ [ 'user-1', remoteUser ] ])
+                } as unknown as IReduxState['features/base/participants']
+            });
+
+            store.dispatch({
+                data: {
+                    name: 'endpoint_reaction',
+                    reactions: [ 'joy', 'joy', 'invalid', 'like', 'clap', 'heart' ],
+                    timestamp: 123
+                },
+                participant: endpointSender,
+                type: ENDPOINT_MESSAGE_RECEIVED
+            });
+
+            expect(mocks.pushReactions).toHaveBeenCalledWith([ 'joy', 'like', 'clap' ]);
+            expect(passedToNext.some(a => a.type === ADD_MESSAGE
+                && a.isReaction === true
+                && a.message === 'joy like clap')).toBe(true);
+        });
+
+        it('handles NON_PARTICIPANT_MESSAGE_RECEIVED for system messages and ignores MODERATE_CHAT_MESSAGE', () => {
+            const { passedToNext, store } = createTestStore();
+
+            store.dispatch({
+                data: { name: MODERATE_CHAT_MESSAGE },
+                participantId: 'sys-1',
+                type: NON_PARTICIPANT_MESSAGE_RECEIVED
+            });
+            expect(passedToNext.filter(a => a.type === ADD_MESSAGE)).toHaveLength(0);
+
+            store.dispatch({
+                json: { message: 'Welcome announcement', type: MESSAGE_TYPE_SYSTEM },
+                participantId: 'sys-1',
+                type: NON_PARTICIPANT_MESSAGE_RECEIVED
+            });
+
+            expect(passedToNext.some(a => a.type === ADD_MESSAGE
+                && a.message === 'Welcome announcement'
+                && a.messageType === MESSAGE_TYPE_REMOTE
+                && a.privateMessage === true)).toBe(true);
+        });
+    });
+
+    describe('PARTICIPANT_JOINED, PARTICIPANT_LEFT, and PARTICIPANT_UPDATED', () => {
+        it('clears privateMessageRecipient on PARTICIPANT_LEFT when matching and notifies change', () => {
+            const recipient = { id: 'p-2', name: 'Bob' } as IParticipant;
+            const { passedToNext, store } = createTestStore({
+                'features/chat': {
+                    focusedTab: ChatTabs.CHAT,
+                    messages: [],
+                    privateMessageRecipient: recipient
+                } as unknown as IReduxState['features/chat']
+            });
+
+            store.dispatch({
+                participant: { id: 'p-2' },
+                type: PARTICIPANT_LEFT
+            });
+
+            expect(passedToNext).toContainEqual({
+                participant: undefined,
+                type: SET_PRIVATE_MESSAGE_RECIPIENT
+            });
+            expect(passedToNext.some(a => a.type === NOTIFY_PRIVATE_RECIPIENTS_CHANGED)).toBe(true);
+        });
+
+        it('notifies private recipients changed on PARTICIPANT_UPDATED only when display name differs', () => {
+            const { passedToNext, store } = createTestStore({
+                'features/base/participants': {
+                    local: { id: 'local-1', local: true, name: 'Local User' } as IParticipant,
+                    remote: new Map([ [ 'p-2', { id: 'p-2', name: 'Bob' } as IParticipant ] ])
+                } as unknown as IReduxState['features/base/participants']
+            });
+
+            store.dispatch({
+                participant: { id: 'p-2', name: 'Bob' },
+                type: PARTICIPANT_UPDATED
+            });
+            expect(passedToNext.filter(a => a.type === NOTIFY_PRIVATE_RECIPIENTS_CHANGED)).toHaveLength(0);
+
+            store.dispatch({
+                participant: { id: 'p-2', name: 'Bob Renamed' },
+                type: PARTICIPANT_UPDATED
+            });
+            expect(passedToNext.filter(a => a.type === NOTIFY_PRIVATE_RECIPIENTS_CHANGED)).toHaveLength(1);
+        });
+
+        it('replays moderated messages after delay and retries on failure when local moderator sees participant join', () => {
+            vi.useFakeTimers();
+            const { conference } = createMockConference();
+
+            conference.sendPrivateTextMessage.mockImplementationOnce(() => {
+                throw new Error('transient');
+            });
+
+            const moderatedMsg = createMessage({
+                isModerated: true,
+                messageId: 'msg-delayed',
+                moderationReason: 'spam'
+            });
+            const { passedToNext, store } = createTestStore({
+                'features/base/conference': { conference } as unknown as IReduxState['features/base/conference'],
+                'features/base/participants': {
+                    local: { id: 'local-1', local: true, role: 'moderator' } as IParticipant,
+                    remote: new Map()
+                } as unknown as IReduxState['features/base/participants'],
+                'features/chat': {
+                    focusedTab: ChatTabs.CHAT,
+                    messages: [ moderatedMsg ]
+                } as unknown as IReduxState['features/chat']
+            });
+
+            store.dispatch({
+                participant: { id: 'p-new', name: 'Newcomer' },
+                type: PARTICIPANT_JOINED
+            });
+
+            expect(passedToNext.some(a => a.type === NOTIFY_PRIVATE_RECIPIENTS_CHANGED)).toBe(true);
+            expect(conference.sendPrivateTextMessage).not.toHaveBeenCalled();
+
+            vi.advanceTimersByTime(3000);
+            expect(conference.sendPrivateTextMessage).toHaveBeenCalledTimes(1);
+
+            vi.advanceTimersByTime(1000);
+            expect(conference.sendPrivateTextMessage).toHaveBeenCalledTimes(2);
+            expect(conference.sendPrivateTextMessage).toHaveBeenLastCalledWith(
+                'p-new',
+                JSON.stringify({
+                    type: MODERATE_CHAT_MESSAGE,
+                    messageId: 'msg-delayed',
+                    reason: 'spam'
+                }),
+                'json-message'
+            );
         });
     });
 
@@ -933,6 +1150,185 @@ describe('chat/middleware', () => {
             expect(passedToNext.some(a => a.type === ADD_MESSAGE
                 && a.isReaction === true
                 && a.message === '🔥')).toBe(true);
+        });
+    });
+
+    describe('CONFERENCE_JOINED, conference listeners & lobby helpers', () => {
+        it('registers conference listeners on join and skips them for recorders', () => {
+            const { conference, listeners } = createMockConference();
+
+            const recorderStore = createTestStore({
+                'features/base/config': { iAmRecorder: true } as unknown as IReduxState['features/base/config']
+            });
+
+            recorderStore.store.dispatch({ conference, type: CONFERENCE_JOINED });
+            expect(conference.on).not.toHaveBeenCalled();
+
+            const regularStore = createTestStore();
+
+            regularStore.store.dispatch({ conference, type: CONFERENCE_JOINED });
+            expect(conference.on).toHaveBeenCalled();
+            expect(listeners.has('conference.messageReceived')).toBe(true);
+            expect(listeners.has('conference.privateMessageReceived')).toBe(true);
+            expect(listeners.has('conference.messageCorrected')).toBe(true);
+            expect(listeners.has('conference.messageModerated')).toBe(true);
+            expect(listeners.has('conference.messageRetracted')).toBe(true);
+            expect(listeners.has('conference.error')).toBe(true);
+        });
+
+        it('handles incoming group, private, GIF, error, correction, retraction, moderation, and reaction events', () => {
+            const { conference, listeners } = createMockConference();
+            const remoteParticipant = { id: 'p-2', name: 'Bob' } as IParticipant;
+            const existingMsg = createMessage({ messageId: 'msg-1', participantId: 'p-2' });
+            const { passedToNext, store, updateState } = createTestStore({
+                'features/base/conference': { conference } as unknown as IReduxState['features/base/conference'],
+                'features/base/participants': {
+                    local: { id: 'local-1', local: true, name: 'Local' } as IParticipant,
+                    remote: new Map([ [ 'p-2', remoteParticipant ] ])
+                } as unknown as IReduxState['features/base/participants'],
+                'features/chat': {
+                    focusedTab: ChatTabs.CHAT,
+                    isOpen: false,
+                    messages: [ existingMsg ],
+                    moderatedMessages: new Map(),
+                    pendingModerations: { 'msg-premod': 'policy' },
+                    privateMessageRecipient: undefined
+                } as unknown as IReduxState['features/chat']
+            });
+
+            store.dispatch({ conference, type: CONFERENCE_JOINED });
+
+            // Regular incoming live message (no history timestamp -> notification + sound)
+            listeners.get('conference.messageReceived')?.('p-2', 'Hey everyone', undefined, 'Bob', false, 'msg-live', 'token');
+            expect(passedToNext.some(a => a.type === ADD_MESSAGE && a.message === 'Hey everyone')).toBe(true);
+            expect(notifyReceivedChatMessage).toHaveBeenCalledWith({
+                body: 'Hey everyone',
+                from: 'p-2',
+                messageId: 'msg-live',
+                nick: 'Bob',
+                privateMessage: false,
+                replyToMessageId: undefined,
+                ts: undefined
+            });
+            expect(mocks.showMessageNotification).toHaveBeenCalled();
+            expect(mocks.playSound).toHaveBeenCalledWith(INCOMING_MSG_SOUND_ID);
+
+            // GIF message in tile mode adds GIF without chat message
+            vi.clearAllMocks();
+            mocks.isGifEnabled.mockReturnValue(true);
+            mocks.isGifMessage.mockReturnValue(true);
+            listeners.get('conference.messageReceived')?.('p-2', 'gif://cat', 2000, 'Bob', false, 'msg-gif', 'token');
+            expect(mocks.addGif).toHaveBeenCalledWith('p-2', 'https://example.com/cat.gif');
+            expect(notifyReceivedChatMessage).not.toHaveBeenCalled();
+
+            // Pre-moderated message omits real body and suppresses notification
+            mocks.isGifEnabled.mockReturnValue(false);
+            mocks.isGifMessage.mockReturnValue(false);
+            listeners.get('conference.messageReceived')?.('p-2', 'Blocked', undefined, 'Bob', false, 'msg-premod', 'token');
+            expect(notifyReceivedChatMessage).toHaveBeenCalledWith(expect.objectContaining({
+                body: 'chat.moderatedMessage',
+                messageId: 'msg-premod'
+            }));
+            expect(mocks.showMessageNotification).not.toHaveBeenCalled();
+
+            // Private incoming message
+            listeners.get('conference.privateMessageReceived')?.('p-2', 'DM hi', 4000, 'msg-dm', 'Bob', false);
+            expect(passedToNext.some(a => a.type === ADD_MESSAGE
+                && a.message === 'DM hi'
+                && a.privateMessage === true)).toBe(true);
+
+            // Message correction, moderation, retraction, moderation supported, reaction, and conference error
+            listeners.get('conference.messageCorrected')?.('p-2', 'msg-1', 'Corrected text', '2026-01-01T00:00:00.000Z');
+            expect(passedToNext).toContainEqual({
+                message: {
+                    editedAt: new Date('2026-01-01T00:00:00.000Z').getTime(),
+                    message: 'Corrected text',
+                    messageId: 'msg-1',
+                    participantId: 'p-2'
+                },
+                type: EDIT_MESSAGE
+            });
+
+            listeners.get('conference.messageModerated')?.('msg-1', 'spam');
+            expect(passedToNext).toContainEqual({
+                messageId: 'msg-1',
+                reason: 'spam',
+                type: MODERATE_MESSAGE
+            });
+
+            listeners.get('conference.messageRetracted')?.('p-2', 'msg-1');
+            expect(passedToNext).toContainEqual({
+                messageId: 'msg-1',
+                retractedBy: 'p-2',
+                type: RETRACT_MESSAGE
+            });
+
+            // Mismatching retractor ID does not retract
+            vi.clearAllMocks();
+            updateState({
+                'features/chat': {
+                    focusedTab: ChatTabs.CHAT,
+                    messages: [ existingMsg ],
+                    pendingModerations: {}
+                } as unknown as IReduxState['features/chat']
+            });
+            listeners.get('conference.messageRetracted')?.('wrong-user', 'msg-1');
+            expect(passedToNext.some(a => a.type === RETRACT_MESSAGE && a.retractedBy === 'wrong-user')).toBe(false);
+
+            listeners.get('conference.messageModerationSupportedChanged')?.(true);
+            expect(passedToNext).toContainEqual({
+                supported: true,
+                type: SET_MESSAGE_MODERATION_SUPPORTED
+            });
+
+            listeners.get('conference.reactionReceived')?.('p-2', [ '👍', '🎉' ], 'msg-1');
+            expect(passedToNext).toContainEqual({
+                messageId: 'msg-1',
+                participantId: 'p-2',
+                reactionList: [ '👍', '🎉' ],
+                type: ADD_MESSAGE_REACTION
+            });
+
+            listeners.get('conference.error')?.('conference.chatError', 'Rate limit exceeded');
+            expect(passedToNext.some(a => a.type === ADD_MESSAGE
+                && a.messageType === MESSAGE_TYPE_ERROR
+                && a.message === 'Rate limit exceeded')).toBe(true);
+        });
+
+        it('handles exported lobby message receive and retract thunks', async () => {
+            const lobbyMsg = createMessage({
+                lobbyChat: true,
+                messageId: 'lobby-msg-1',
+                participantId: 'knocker-1'
+            });
+            const { passedToNext, store } = createTestStore({
+                'features/chat': {
+                    focusedTab: ChatTabs.CHAT,
+                    isOpen: false,
+                    lobbyMessageRecipient: { id: 'knocker-1', name: 'Knocker' },
+                    messages: [ lobbyMsg ],
+                    pendingModerations: {}
+                } as unknown as IReduxState['features/chat']
+            });
+
+            await handleLobbyMessageReceived('Let me in', 'knocker-1', 'lobby-msg-2')(
+                store.dispatch,
+                store.getState as () => IReduxState
+            );
+            expect(passedToNext.some(a => a.type === ADD_MESSAGE
+                && a.lobbyChat === true
+                && a.displayName === 'Knocker'
+                && a.message === 'Let me in')).toBe(true);
+
+            handleLobbyMessageRetracted('lobby-msg-1', 'knocker-1')(
+                store.dispatch,
+                store.getState as () => IReduxState
+            );
+            expect(passedToNext).toContainEqual({
+                messageId: 'lobby-msg-1',
+                retractedBy: 'knocker-1',
+                type: RETRACT_MESSAGE
+            });
         });
     });
 
